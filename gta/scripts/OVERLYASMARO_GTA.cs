@@ -72,7 +72,7 @@ public class OverlyAsmaroGTA : Script
     {
         Dir = Path.Combine(Path.GetTempPath(), "asmaro_gta");
         try { Directory.CreateDirectory(Dir); } catch { }
-        LoadSpawn(); RLoad();
+        LoadSpawn(); RLoad(); LoadLook();
         Interval = 0;
         Tick += OnTick;
         KeyDown += OnKey;
@@ -933,6 +933,267 @@ public class OverlyAsmaroGTA : Script
     }
 
     // تيربو بيتراكم: كل تيربو إضافي بيزيد القوة والمدة
+
+    // =====================================================================
+    //  ===== تعديلات جديدة: كاميرا التيربو / رامب / كوكب / زلزال / فضائي / زومبي / تخريبات جديدة =====
+    // =====================================================================
+
+    // ---- كاميرا التيربو: تقرّب نتفة صغيرة وترجع مع رجّة خفيفة (إحساس الدفشة) ----
+    DateTime KickT0 = DateTime.MinValue; float KickAmp = 1f; Camera KickCam;
+    void CamKick(float m) { KickT0 = DateTime.Now; KickAmp = Math.Min(1.8f, 0.8f + 0.25f * m); }
+    void CamTick()
+    {
+        try
+        {
+            double t = (DateTime.Now - KickT0).TotalMilliseconds;
+            bool inCar = P.IsInVehicle();
+            int vm = inCar ? Function.Call<int>(Hash.GET_FOLLOW_VEHICLE_CAM_VIEW_MODE) : Function.Call<int>(Hash.GET_FOLLOW_PED_CAM_VIEW_MODE);
+            bool active = KickT0 != DateTime.MinValue && t >= 0 && t <= 560 && vm != 4;
+            if (!active)
+            {
+                if (KickCam != null) { World.RenderingCamera = null; KickCam.Delete(); KickCam = null; }
+                return;
+            }
+            if (KickCam == null)
+            {
+                if (World.RenderingCamera != null) return;
+                KickCam = World.CreateCamera(GameplayCamera.Position, GameplayCamera.Rotation, GameplayCamera.FieldOfView);
+            }
+            float k;
+            if (t < 140) { k = (float)(t / 140.0); k = k * k * (3f - 2f * k); }
+            else { k = 1f - (float)((t - 140.0) / 420.0); k = k * k; }
+            float sh = t > 140 ? 0.45f * KickAmp * k : 0f;
+            KickCam.Position = GameplayCamera.Position + GameplayCamera.Direction * (0.8f * KickAmp * k);
+            KickCam.Rotation = GameplayCamera.Rotation + new Vector3(Rf(-sh, sh), 0f, Rf(-sh, sh));
+            KickCam.FieldOfView = GameplayCamera.FieldOfView - 5f * KickAmp * k;
+            World.RenderingCamera = KickCam;
+        }
+        catch { }
+    }
+
+    // ---- رامب: بتطلع قدام مقدمة السيارة مباشرة (الدواليب بتدعس عليها وبتطير) ----
+    class RampI { public Vector3 C, D; public float Len, Wid; public DateTime Until; }
+    readonly List<RampI> RampsL = new List<RampI>();
+    DateTime RampLaunchNext = DateTime.MinValue;
+
+    bool Bounds(Model md, out Vector3 mn, out Vector3 mx)
+    {
+        mn = new Vector3(-2, -4, 0); mx = new Vector3(2, 4, 1);
+        try
+        {
+            OutputArgument a = new OutputArgument(), b = new OutputArgument();
+            Function.Call((Hash)0x03E8D3D5F549087AUL, md.Hash, a, b);
+            mn = a.GetResult<Vector3>(); mx = b.GetResult<Vector3>();
+            return true;
+        }
+        catch { return false; }
+    }
+    float RayZ(Vector3 from, Vector3 to)
+    {
+        try
+        {
+            OutputArgument oh = new OutputArgument(), oe = new OutputArgument(), on = new OutputArgument(), oent = new OutputArgument();
+            int h = Function.Call<int>((Hash)0x377906D8A31E5586UL, from.X, from.Y, from.Z, to.X, to.Y, to.Z, 16, 0, 7);
+            Function.Call<int>((Hash)0x3D87450E15D98694UL, h, oh, oe, on, oent);
+            if (oh.GetResult<bool>()) return oe.GetResult<Vector3>().Z;
+        }
+        catch { }
+        return float.NaN;
+    }
+    void MakeRamp(int ri, Dictionary<string, string> c)
+    {
+        Ped p = P; Vehicle v = p.IsInVehicle() ? p.CurrentVehicle : null;
+        Entity b = v != null ? (Entity)v : (Entity)p;
+        float hd = b.Heading, rad = hd * 3.14159265f / 180f;
+        Vector3 dir = new Vector3(-(float)Math.Sin(rad), (float)Math.Cos(rad), 0f);
+        float carHalf = 0.6f;
+        if (v != null) { Vector3 vmn, vmx; if (Bounds(v.Model, out vmn, out vmx)) carHalf = (vmx.Y - vmn.Y) / 2f; else carHalf = 2.4f; }
+        string[] ms = { "stt_prop_ramp_jump_s", "prop_mp_ramp_01", "stt_prop_ramp_jump_m", "prop_mp_ramp_03", "prop_jetski_ramp_01" };
+        foreach (string m in ms)
+        {
+            Model md = new Model(m);
+            if (!md.IsValid) continue;
+            md.Request(3000);
+            Vector3 mn, mx; Bounds(md, out mn, out mx);
+            float dx = mx.X - mn.X, dy = mx.Y - mn.Y;
+            bool ax = dx > dy; float len = Math.Max(dx, dy), wid = Math.Min(dx, dy);
+            if (len > 18f || len < 2f) { md.MarkAsNoLongerNeeded(); continue; }
+            Vector3 pos = b.Position + dir * (carHalf + 0.4f + len / 2f + ri * (len + 16f));
+            pos.Z = World.GetGroundHeight(pos + new Vector3(0f, 0f, 3f));
+            Prop r = World.CreateProp(md, pos, false, false);
+            md.MarkAsNoLongerNeeded();
+            if (r == null) continue;
+            float baseH = hd + (ax ? 90f : 0f);
+            r.Heading = baseH;
+            r.IsPositionFrozen = true;
+            Spawned(r, 3.2f);
+            Script.Wait(60);
+            Vector3 up = new Vector3(0f, 0f, 6f), dn = new Vector3(0f, 0f, 4f);
+            Vector3 pa = pos - dir * (len * 0.38f), pb = pos + dir * (len * 0.38f);
+            float za = RayZ(pa + up, pa - dn), zb = RayZ(pb + up, pb - dn);
+            if (!float.IsNaN(za) && !float.IsNaN(zb) && za > zb + 0.25f) r.Heading = baseH + 180f;
+            Track(r, 45, true);
+            if (ri == 0 && c != null) Tag(r, c, 2f);
+            RampI rp = new RampI(); rp.C = pos; rp.D = dir; rp.Len = len; rp.Wid = wid; rp.Until = DateTime.Now.AddSeconds(45);
+            RampsL.Add(rp);
+            return;
+        }
+    }
+
+    // ---- كوكب بينزل ويخبط بالأرض ----
+    class Plnt { public Vector3 Pos, Vel, Hit; public float Sz; public int Kind; }
+    readonly List<Plnt> Planets = new List<Plnt>();
+    void SpawnPlanet()
+    {
+        double an = R.NextDouble() * 6.283; float rd = Rf(70f, 150f);
+        Vector3 hit = P.Position + new Vector3((float)Math.Cos(an) * rd, (float)Math.Sin(an) * rd, 0f);
+        hit.Z = World.GetGroundHeight(hit + new Vector3(0f, 0f, 50f));
+        Plnt q = new Plnt();
+        q.Hit = hit; q.Sz = Rf(40f, 62f); q.Kind = R.Next(3);
+        q.Pos = hit + new Vector3(Rf(-260f, -140f), Rf(-160f, 160f), 560f);
+        q.Vel = (q.Hit - q.Pos) * (1f / 6.5f);
+        Planets.Add(q);
+        Sub("~r~PLANET INCOMING!");
+    }
+    void PlanetImpact(Plnt q)
+    {
+        Vector3 h = q.Hit;
+        for (int k = 0; k < 16; k++)
+        {
+            double an = R.NextDouble() * 6.283; float rd = Rf(0f, 70f);
+            Boom(h + new Vector3((float)Math.Cos(an) * rd, (float)Math.Sin(an) * rd, 1f), (k % 3 == 0) ? 4 : 6, 4f);
+        }
+        Function.Call(Hash.SHAKE_GAMEPLAY_CAM, "LARGE_EXPLOSION_SHAKE", 4f);
+        foreach (Vehicle x in World.GetNearbyVehicles(h, 280f))
+        {
+            if (!Ok(x)) continue;
+            Vector3 d = x.Position - h; float L = d.Length(); if (L < 1f) L = 1f;
+            float f = 55f * (1f - Math.Min(1f, L / 280f)) + 6f;
+            x.Velocity = x.Velocity + new Vector3(d.X / L * f, d.Y / L * f, f * 0.55f);
+        }
+        int n = 0;
+        foreach (Ped x in World.GetNearbyPeds(h, 280f))
+        {
+            if (!Ok(x) || n++ > 40) continue;
+            Vector3 d = x.Position - h; float L = d.Length(); if (L < 1f) L = 1f;
+            float f = 40f * (1f - Math.Min(1f, L / 280f)) + 5f;
+            Function.Call(Hash.SET_PED_TO_RAGDOLL, x.Handle, 3000, 3000, 0, false, false, false);
+            x.Velocity = new Vector3(d.X / L * f, d.Y / L * f, f * 0.5f);
+        }
+    }
+    void PlanetsTick(float dt)
+    {
+        for (int i = Planets.Count - 1; i >= 0; i--)
+        {
+            Plnt q = Planets[i];
+            q.Pos = q.Pos + q.Vel * dt;
+            int r1 = 60, g1 = 130, b1 = 255;
+            if (q.Kind == 1) { r1 = 255; g1 = 120; b1 = 40; }
+            if (q.Kind == 2) { r1 = 200; g1 = 70; b1 = 50; }
+            Function.Call(Hash.DRAW_MARKER, 28, q.Pos.X, q.Pos.Y, q.Pos.Z, 0f, 0f, 0f, 0f, 0f, 0f, q.Sz * 1.35f, q.Sz * 1.35f, q.Sz * 1.35f, 255, 140, 30, 60, false, false, 2, false, 0, 0, false);
+            Function.Call(Hash.DRAW_MARKER, 28, q.Pos.X, q.Pos.Y, q.Pos.Z, 0f, 0f, 0f, 0f, 0f, 0f, q.Sz, q.Sz, q.Sz, r1, g1, b1, 255, false, false, 2, false, 0, 0, false);
+            Function.Call(Hash.DRAW_MARKER, 28, q.Pos.X + q.Sz * 0.12f, q.Pos.Y, q.Pos.Z + q.Sz * 0.1f, 0f, 0f, 0f, 0f, 0f, 0f, q.Sz * 0.86f, q.Sz * 0.86f, q.Sz * 0.86f, r1 / 2, g1 / 2, b1 / 2, 150, false, false, 2, false, 0, 0, false);
+            if (q.Kind == 1) Function.Call(Hash.DRAW_MARKER, 25, q.Pos.X, q.Pos.Y, q.Pos.Z, 0f, 0f, 0f, 70f, 0f, 20f, q.Sz * 2.4f, q.Sz * 2.4f, 2f, 255, 220, 150, 200, false, false, 2, false, 0, 0, false);
+            Function.Call((Hash)0xF2A1B2771A01DBD4UL, q.Pos.X, q.Pos.Y, q.Pos.Z - q.Sz * 0.3f, 255, 150, 60, 500f, 25f);
+            if (q.Pos.Z - q.Hit.Z <= q.Sz * 0.5f) { PlanetImpact(q); Planets.RemoveAt(i); }
+        }
+    }
+
+    // ---- الفضائي: سلاحه بيعمل موجة بقوس قدامه بتدفش كل شي ----
+    class APulse { public Vector3 O, F; public DateTime T0; }
+    readonly List<APulse> APulses = new List<APulse>();
+    readonly Dictionary<int, DateTime> AlNext = new Dictionary<int, DateTime>();
+    bool ArcPush(Entity e, Vector3 o, Vector3 f, float rng, float power, float up)
+    {
+        Vector3 d = e.Position - o; d.Z = 0f;
+        float L = d.Length(); if (L < 1f || L > rng) return false;
+        float fl = f.Length(); if (fl < 0.01f) return false;
+        if (Vector3.Dot(d, f) / (L * fl) < 0.5f) return false;
+        float s = power * (1.2f - L / rng);
+        e.Velocity = e.Velocity + new Vector3(d.X / L * s, d.Y / L * s, up);
+        return true;
+    }
+    void AlienArc(Ped al)
+    {
+        DateTime now = DateTime.Now; DateTime nx;
+        if (AlNext.TryGetValue(al.Handle, out nx) && now < nx) return;
+        AlNext[al.Handle] = now.AddMilliseconds(700);
+        Vector3 o = al.Position + new Vector3(0f, 0f, 0.9f), f = al.ForwardVector; f.Z = 0f;
+        APulse ap = new APulse(); ap.O = o; ap.F = f; ap.T0 = now; APulses.Add(ap);
+        foreach (Vehicle x in World.GetNearbyVehicles(o, 40f)) { if (Ok(x)) ArcPush(x, o, f, 40f, 17f, 5f); }
+        foreach (Ped x in World.GetNearbyPeds(o, 40f))
+        {
+            if (!Ok(x) || x == al) continue;
+            if (ArcPush(x, o, f, 40f, 14f, 3f)) Function.Call(Hash.SET_PED_TO_RAGDOLL, x.Handle, 1600, 1600, 0, false, false, false);
+        }
+    }
+    void AlienDraw()
+    {
+        DateTime now = DateTime.Now;
+        for (int i = APulses.Count - 1; i >= 0; i--)
+        {
+            APulse ap = APulses[i];
+            float age = (float)(now - ap.T0).TotalSeconds;
+            if (age > 0.55f) { APulses.RemoveAt(i); continue; }
+            float rr = 2f + age * 70f; int al = (int)(220 * (1f - age / 0.55f));
+            for (int j = -5; j <= 5; j++)
+            {
+                float a = j * 0.15f, ca = (float)Math.Cos(a), sa = (float)Math.Sin(a);
+                Vector3 pt = ap.O + new Vector3(ap.F.X * ca - ap.F.Y * sa, ap.F.X * sa + ap.F.Y * ca, 0f) * rr;
+                Function.Call(Hash.DRAW_MARKER, 28, pt.X, pt.Y, pt.Z, 0f, 0f, 0f, 0f, 0f, 0f, 2.6f, 2.6f, 2.6f, 80, 255, 160, al, false, false, 2, false, 0, 0, false);
+            }
+        }
+    }
+
+    // ---- زومبي: بيمشي متعثر وبيلحقك ----
+    readonly List<Ped> Zombies = new List<Ped>();
+    readonly Dictionary<int, DateTime> ZBite = new Dictionary<int, DateTime>();
+    Ped ZombieOne()
+    {
+        double an = R.NextDouble() * 6.283; float rd = Rf(20f, 32f);
+        Vector3 pos = P.Position + new Vector3((float)Math.Cos(an) * rd, (float)Math.Sin(an) * rd, 0.6f);
+        Model md = new Model("u_m_y_zombie_01");
+        if (!md.IsValid) { Sub("~r~Zombie model not found"); return null; }
+        md.Request(4000);
+        Ped z = World.CreatePed(md, pos);
+        md.MarkAsNoLongerNeeded();
+        if (z == null) return null;
+        Keep(z);
+        Function.Call(Hash.SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, z.Handle, true);
+        string cs = "move_m@drunk@verydrunk";
+        Function.Call(Hash.REQUEST_ANIM_SET, cs);
+        for (int w = 0; w < 40 && !Function.Call<bool>(Hash.HAS_ANIM_SET_LOADED, cs); w++) Script.Wait(10);
+        Function.Call(Hash.SET_PED_MOVEMENT_CLIPSET, z.Handle, cs, 0.4f);
+        Function.Call(Hash.SET_PED_MOVE_RATE_OVERRIDE, z.Handle, 0.85f);
+        z.Health = 250;
+        Track(z, 100, false); Spawned(z, 2.4f); Zombies.Add(z);
+        Function.Call(Hash.TASK_GO_TO_ENTITY, z.Handle, P.Handle, -1, 2.0f, 1.0f, 0f, 0);
+        return z;
+    }
+    void SpawnZombies(Dictionary<string, string> c, int n)
+    {
+        Rep(n, 4, 4, 450, delegate(int k) { Ped z = ZombieOne(); if (z != null && k == 0) Tag(z, c, 1.2f); });
+    }
+    void ZombiesTick(Ped p, Vehicle v, DateTime now)
+    {
+        if (Fr % 12 != 0) return;
+        for (int zi = Zombies.Count - 1; zi >= 0; zi--)
+        {
+            Ped z = Zombies[zi];
+            if (!Ok(z) || z.IsDead) { Zombies.RemoveAt(zi); continue; }
+            float zd = z.Position.DistanceTo(p.Position);
+            if (Fr % 96 == 0 && zd > 2.2f) Function.Call(Hash.TASK_GO_TO_ENTITY, z.Handle, p.Handle, -1, 2.0f, 1.0f, 0f, 0);
+            DateTime zb;
+            if (zd < 2.1f && (!ZBite.TryGetValue(z.Handle, out zb) || now > zb))
+            {
+                ZBite[z.Handle] = now.AddMilliseconds(1300);
+                p.Health = Math.Max(p.Health - 12, 2);
+                if (v == null) Function.Call(Hash.SET_PED_TO_RAGDOLL, p.Handle, 700, 700, 0, false, false, false);
+                Function.Call(Hash.SHAKE_GAMEPLAY_CAM, "HAND_SHAKE", 0.7f);
+            }
+        }
+    }
+
     void StackBoost(string key, int ms, float baseM, int n)
     {
         DateTime now = DateTime.Now; int lvl = 0;
@@ -946,6 +1207,93 @@ public class OverlyAsmaroGTA : Script
         TurboKick(baseM * (1f + 0.35f * (lvl - 1)));
     }
     float LvlM(string k) { int l; if (!BoostLvl.TryGetValue(k, out l)) l = 1; return 1f + 0.35f * (l - 1); }
+
+    // ---------------- تخريبات إضافية: ليزر / سوبرمان / مسدس الجاذبية / كونغ / مهاجمين ----------------
+    Entity GravE; bool MtGps = true;
+    void Atk(string weapon, string model, Dictionary<string, string> c, float r) { Many(new string[] { model }, weapon, N(c, 1), r, c, true); }
+    void PigOne(Vector3 pos)
+    {
+        Model md = new Model("a_c_pig"); if (!md.IsValid) return;
+        md.Request(3000);
+        Ped pg = World.CreatePed(md, pos); md.MarkAsNoLongerNeeded();
+        if (pg == null) return;
+        Track(pg, 60, true); Spawned(pg, 1.6f);
+    }
+    void AtkClear(bool pigs)
+    {
+        int n = 0;
+        foreach (Ped x in World.GetNearbyPeds(P.Position, 150f))
+        {
+            if (x == P || !Ok(x) || x.IsDead || n >= 40) continue;
+            if (!Function.Call<bool>(Hash.IS_PED_IN_COMBAT, x.Handle, P.Handle)) continue;
+            Vector3 ps = x.Position; x.Delete(); n++;
+            if (pigs) PigOne(ps);
+        }
+        Sub(pigs ? "~y~Attackers turned into pigs" : "~y~Attackers removed");
+    }
+    bool InBeam(Vector3 a, Vector3 dir, Vector3 q, float w)
+    {
+        float t = Vector3.Dot(q - a, dir); if (t < 2f || t > 130f) return false;
+        return (a + dir * t).DistanceTo(q) < w;
+    }
+    bool Ctl(int id) { return Function.Call<bool>(Hash.IS_CONTROL_PRESSED, 0, id); }
+    void NewFxTick(Ped p, Vehicle v, DateTime now)
+    {
+        if (!Fx.ContainsKey("laser") && !Fx.ContainsKey("superman") && !Fx.ContainsKey("gravgun") && !Fx.ContainsKey("kong")) return;
+        Vector3 cam = Function.Call<Vector3>(Hash.GET_GAMEPLAY_CAM_COORD);
+        Vector3 rot = Function.Call<Vector3>(Hash.GET_GAMEPLAY_CAM_ROT, 2);
+        float rx = rot.X * 0.0174533f, rz = rot.Z * 0.0174533f;
+        Vector3 dir = new Vector3(-(float)Math.Sin(rz) * (float)Math.Cos(rx), (float)Math.Cos(rz) * (float)Math.Cos(rx), (float)Math.Sin(rx));
+        if (Fx.ContainsKey("laser") && Ctl(24))
+        {
+            Vector3 from = Function.Call<Vector3>(Hash.GET_PED_BONE_COORDS, p.Handle, 31086, 0f, 0f, 0f);
+            Vector3 to = from + dir * 90f;
+            Function.Call(Hash.DRAW_LINE, from.X, from.Y, from.Z, to.X, to.Y, to.Z, 255, 20, 20, 255);
+            if (Fr % 6 == 0)
+            {
+                int k = 0;
+                foreach (Vehicle x in World.GetNearbyVehicles(p.Position, 130f)) { if (x == v || !Ok(x) || k >= 6) continue; if (InBeam(cam, dir, x.Position, 3.5f)) { Boom(x.Position, 1, 0.8f); k++; } }
+                foreach (Ped x in World.GetNearbyPeds(p.Position, 130f)) { if (x == p || !Ok(x) || x.IsDead || k >= 6) continue; if (InBeam(cam, dir, x.Position, 2f)) { Boom(x.Position, 1, 0.6f); k++; } }
+                if (k == 0) Boom(from + dir * 45f, 1, 0.7f);
+            }
+        }
+        if (Fx.ContainsKey("superman") && !p.IsInVehicle())
+        {
+            float sp = Ctl(21) ? 70f : (Ctl(32) ? 28f : 0f);
+            float up = Ctl(22) ? 14f : (Ctl(36) ? -14f : 0f);
+            p.Heading = rot.Z;
+            p.Velocity = dir * sp + new Vector3(0f, 0f, up);
+        }
+        if (Fx.ContainsKey("gravgun"))
+        {
+            bool aim = Ctl(25), atk = Ctl(24);
+            if (GravE != null && !Ok(GravE)) GravE = null;
+            if (aim && GravE == null)
+            {
+                Entity best = null; float bd = 60f;
+                foreach (Vehicle x in World.GetNearbyVehicles(p.Position, 60f)) { if (x == v || !Ok(x)) continue; if (InBeam(cam, dir, x.Position, 5f)) { float dd = x.Position.DistanceTo(p.Position); if (dd < bd) { bd = dd; best = x; } } }
+                foreach (Ped x in World.GetNearbyPeds(p.Position, 60f)) { if (x == p || !Ok(x)) continue; if (InBeam(cam, dir, x.Position, 3f)) { float dd = x.Position.DistanceTo(p.Position); if (dd < bd) { bd = dd; best = x; } } }
+                GravE = best;
+            }
+            if (GravE != null)
+            {
+                if (GravE is Ped) Function.Call(Hash.SET_PED_TO_RAGDOLL, GravE.Handle, 1000, 1000, 0, false, false, false);
+                if (atk) { GravE.Velocity = dir * 80f; GravE = null; }
+                else if (aim) { Vector3 tg = cam + dir * 9f; GravE.Velocity = (tg - GravE.Position) * 6f; }
+                else GravE = null;
+            }
+        }
+        if (Fx.ContainsKey("kong"))
+        {
+            Function.Call(Hash.SET_SUPER_JUMP_THIS_FRAME, Function.Call<int>(Hash.PLAYER_ID));
+            if (Ctl(24) && Fr % 12 == 0)
+            {
+                Vector3 at = p.Position + dir * 6f;
+                foreach (Vehicle x in World.GetNearbyVehicles(at, 14f)) { if (x == v || !Ok(x)) continue; x.Velocity = x.Velocity + dir * 28f + new Vector3(0f, 0f, 7f); }
+                foreach (Ped x in World.GetNearbyPeds(at, 12f)) { if (x == p || !Ok(x)) continue; Function.Call(Hash.SET_PED_TO_RAGDOLL, x.Handle, 1500, 1500, 0, false, false, false); x.Velocity = dir * 22f + new Vector3(0f, 0f, 6f); }
+            }
+        }
+    }
 
     // ---------------- تنفيذ الأوامر ----------------
     void Run(Dictionary<string, string> c)
@@ -965,13 +1313,7 @@ public class OverlyAsmaroGTA : Script
             case "ramp":
                 {
                     int rn = Math.Min(N(c, 1), 12);
-                    string[] ms = { "stt_prop_ramp_jump_m", "prop_mp_ramp_03", "prop_jetski_ramp_01" };
-                    for (int ri = 0; ri < rn; ri++)
-                    {
-                        Prop r = null;
-                        foreach (string m in ms) { r = MkProp(m, Front(18f + ri * 16f)); if (r != null) break; }
-                        if (r != null) { r.Heading = p.Heading; Track(r, 45, true); if (ri == 0) Tag(r, c, 2f); }
-                    }
+                    for (int ri = 0; ri < rn; ri++) MakeRamp(ri, c);
                     break;
                 }
             case "car": { Vehicle n = GiveCar(Cars); Tag(n, c, 2.6f); Extras(Cars, N(c, 1) - 1, false); break; }
@@ -1043,10 +1385,25 @@ public class OverlyAsmaroGTA : Script
             case "pol_heli": if (PolOn) PSummon(2); break;
             case "pol_gang": if (PolOn) PAddZone(Get(c, "u") != "" ? Get(c, "u") : null, true); break;
             case "pol_boost": if (PolOn) PBoostOwner(Get(c, "u"), N(c, 1)); break;
-            case "mt_start": RStop(); PkClear(); CpArmed = false; CpIn = DateTime.MinValue; MtOn = true; MtBase = T(c, 20) * 60; MtEnd = DateTime.Now.AddSeconds(MtBase); CpArmed = true; Function.Call(Hash.SET_NEW_WAYPOINT, CpPos.X, CpPos.Y); Sub("~y~Route set on the map"); break;
+            case "mt_start": try { MountainLook(); } catch { } RStop(); PkClear(); CpArmed = false; CpIn = DateTime.MinValue; MtOn = true; MtBase = T(c, 20) * 60; MtEnd = DateTime.Now.AddSeconds(MtBase); CpArmed = true; Function.Call(Hash.SET_NEW_WAYPOINT, CpPos.X, CpPos.Y); Sub("~y~Route set on the map"); break;
             case "mt_add": MtEnd = MtEnd.AddSeconds(T(c, 60) * N(c, 1)); break;
             case "mt_sub": MtEnd = MtEnd.AddSeconds(-T(c, 60) * N(c, 1)); break;
             case "mt_tp": TP(Top); break;
+            case "mt_stop": MtOn = false; try { MountainLook(); } catch { } Sub("~y~Mountain OFF"); break;
+            case "mt_tpstart": TP(HasSpawn ? Spawn : Spots[0]); break;
+            case "mt_gps": MtGps = !MtGps; if (MtGps) Function.Call(Hash.SET_NEW_WAYPOINT, CpPos.X, CpPos.Y); else Function.Call(Hash.SET_WAYPOINT_OFF); Sub(MtGps ? "~y~GPS ON" : "~y~GPS OFF"); break;
+            case "mt_timer": MtOn = !MtOn; if (MtOn) MtEnd = DateTime.Now.AddSeconds(MtBase); Sub(MtOn ? "~y~Mountain timer ON" : "~y~Mountain timer OFF"); break;
+            case "laser": Ext("laser", Du(c, 15)); Sub("~r~LASER EYES - hold fire"); break;
+            case "superman": Ext("superman", Du(c, 20)); Function.Call(Hash.SET_PED_GRAVITY, p.Handle, false); Function.Call(Hash.SET_PED_CAN_RAGDOLL, p.Handle, false); Sub("~b~SUPERMAN - W fly / Shift boost / Space up / Ctrl down"); break;
+            case "gravgun": Ext("gravgun", Du(c, 20)); Sub("~p~GRAVITY GUN - hold aim to grab, fire to throw"); break;
+            case "kong": Ext("kong", Du(c, 20)); Sub("~o~KING KONG - fire to smash"); break;
+            case "atk_rpg": Atk("weapon_rpg", "g_m_y_lost_01", c, 25f); break;
+            case "atk_mg": Atk("weapon_combatmg", "g_m_y_mexgoon_01", c, 20f); break;
+            case "atk_pistol": Atk("weapon_pistol", "g_m_y_ballasout_01", c, 16f); break;
+            case "atk_melee": Atk("weapon_bat", "g_m_y_famca_01", c, 10f); break;
+            case "atk_pigs": AtkClear(true); break;
+            case "atk_remove": AtkClear(false); break;
+            case "ragdoll": Function.Call(Hash.SET_PED_TO_RAGDOLL, p.Handle, Math.Min(10, T(c, 5)) * 1000, Math.Min(10, T(c, 5)) * 1000, 0, false, false, false); break;
             case "military": TP(new Vector3(-2012f, 3015f, 33f)); break;
             case "funfair": TP(new Vector3(-1640f, -1090f, 14f)); break;
             case "randtp": TP(Spots[R.Next(Spots.Length)]); break;
@@ -1062,6 +1419,10 @@ public class OverlyAsmaroGTA : Script
             case "gunman": Many(new string[] { "g_m_y_mexgoon_01" }, "weapon_assaultrifle", N(c, 1), 14f, c, true); break;
             case "rpgguy": Many(new string[] { "g_m_y_lost_01" }, "weapon_rpg", N(c, 1), 25f, c, true); break;
             case "alien": SpawnAliens(c, N(c, 1)); break;
+            case "zombie": SpawnZombies(c, N(c, 1)); break;
+            case "lowgrav": Ext("lowgrav", Du(c, 15)); Function.Call((Hash)0x740E14FAD5842351UL, 2); Sub("~b~LOW GRAVITY"); break;
+            case "bounce": Ext("bounce", Du(c, 12)); Sub("~y~BOUNCY CAR"); break;
+            case "icegrip": Ext("icegrip", Du(c, 15)); Sub("~b~ICE ROAD"); break;
             case "clown": Many(new string[] { "s_m_y_clown_01" }, "weapon_machete", N(c, 1), 12f, c, true); break;
             case "fighter": Many(new string[] { "g_m_y_mexgoon_01" }, "weapon_unarmed", N(c, 1), 10f, c, true); break;
             case "enemies": Many(new string[] { "g_m_y_ballasout_01", "g_m_y_mexgoon_01", "s_m_y_cop_01" }, "weapon_pistol", N(c, 6), 18f, c, true); break;
@@ -1096,7 +1457,7 @@ public class OverlyAsmaroGTA : Script
             case "jumpup": Ext("jumpup", Du(c, 20)); break;
             case "jumpdown": Ext("jumpdown", Du(c, 20)); break;
             case "gasstuck": Ext("gas", Du(c, 8)); break;
-            case "meteors": SetPw("meteor", c); Ext("meteor", Du(c, 10)); break;
+            case "meteors": { int pc = Math.Min(N(c, 1), 4); Rep(pc, 1, 1, 2500, delegate(int k) { SpawnPlanet(); }); break; }
             case "nuke": SetPw("nuke", c); Ext("nuke", Du(c, 6)); Function.Call(Hash.SHAKE_GAMEPLAY_CAM, "LARGE_EXPLOSION_SHAKE", 2f); break;
             case "drunk":
                 Function.Call(Hash.REQUEST_ANIM_SET, "MOVE_M@DRUNK@VERYDRUNK");
@@ -1178,7 +1539,11 @@ public class OverlyAsmaroGTA : Script
             case "boost":
             case "boost2": BoostLvl.Remove(n); break;
             case "quake": Function.Call(Hash.STOP_GAMEPLAY_CAM_SHAKING, true); break;
+            case "lowgrav": Function.Call((Hash)0x740E14FAD5842351UL, 0); break;
+            case "icegrip": if (p.IsInVehicle()) Function.Call((Hash)0x222FF6A823D122E2UL, p.CurrentVehicle.Handle, false); break;
             case "fire": Function.Call(Hash.STOP_ENTITY_FIRE, p.Handle); break;
+            case "superman": Function.Call(Hash.SET_PED_GRAVITY, p.Handle, true); Function.Call(Hash.SET_PED_CAN_RAGDOLL, p.Handle, true); break;
+            case "gravgun": GravE = null; break;
             case "fart": if (PtfxH != 0) Function.Call(Hash.REMOVE_PARTICLE_FX, PtfxH, false); PtfxH = 0; break;
             case "freeze": if (Ok(FrzE)) FrzE.IsPositionFrozen = false; break;
             case "cage": EndCage(); break;
@@ -1214,7 +1579,7 @@ public class OverlyAsmaroGTA : Script
         Function.Call((Hash)0x2206BF9A37B7F724UL, "RaceTurbo", 0, false);
         Ped q = P;
         if (!q.IsInVehicle()) q.Velocity = new Vector3(q.Velocity.X, q.Velocity.Y, 11f * m);
-        Sub("~y~TURBO!");
+        CamKick(m); Sub("~y~TURBO!");
     }
     Vector3 CpPos = new Vector3(501.6f, 5603.9f, 796.9f);
     readonly List<Ped> Riders = new List<Ped>();
@@ -1228,6 +1593,7 @@ public class OverlyAsmaroGTA : Script
     bool ModeChosen; readonly DateTime HintT0 = DateTime.Now;
     void PickTick()
     {
+        if (WdOn) { try { WdDraw(); } catch { WdOn = false; } return; }
         if (MenuOn) { try { MenuDraw(); } catch (Exception ex) { PolErr("MENU", ex); } return; }
         if (!ModeChosen && RS == 0 && !PolOn)
         {
@@ -1250,6 +1616,7 @@ public class OverlyAsmaroGTA : Script
     }
     void OnKey(object sender, KeyEventArgs e)
     {
+        if (WdOn) { try { WdKey(e); } catch { WdOn = false; } return; }
         RKeys(e);
         if (MenuOn) { try { MenuKey(e); } catch (Exception ex) { PolErr("MENU", ex); } return; }
         if (e.KeyCode == Keys.F6) { MenuOn = true; return; }
@@ -1496,7 +1863,7 @@ public class OverlyAsmaroGTA : Script
     }
 
     // ---------------- أعلام الدول (سيارة عشوائية + علم عالي الدقة يرفرف من الشباك) ----------------
-    class FlagCar { public Vehicle V; public string Cc; public int Side; public DateTime Until; }
+    class FlagCar { public Vehicle V; public string Cc; public int Side; public DateTime Until, Born = DateTime.Now; public bool Painted; }
     readonly List<FlagCar> FlagCars = new List<FlagCar>();
     readonly Dictionary<string, string[]> FlagFr = new Dictionary<string, string[]>();
     readonly HashSet<string> FlagBusy = new HashSet<string>();
@@ -1566,7 +1933,10 @@ public class OverlyAsmaroGTA : Script
                 using (MemoryStream ms = new MemoryStream(b))
                 using (System.Drawing.Image im = System.Drawing.Image.FromStream(ms))
                 using (Bitmap bm = new Bitmap(im))
+                {
+                    try { Color[] pl = FlagPalette(bm); lock (FGL) FlagPal[cc] = pl; } catch { }
                     MakeFrames(bm, cc, Dir, fr);
+                }
                 lock (FGL) FlagFr[cc] = fr;
             }
             catch { try { if (File.Exists(fn)) File.Delete(fn); } catch { } }
@@ -1641,6 +2011,7 @@ public class OverlyAsmaroGTA : Script
         {
             FlagCar f = FlagCars[i];
             if (!Ok(f.V) || now > f.Until) { FlagCars.RemoveAt(i); continue; }
+            if (!f.Painted) { try { PaintFlagCar(f); } catch { f.Painted = true; } }
             if (f.V.Position.DistanceTo(P.Position) > 150f) continue;
             string[] fr = null;
             lock (FGL) { if (!FlagFr.TryGetValue(f.Cc, out fr)) fr = null; }
@@ -2744,6 +3115,7 @@ public class OverlyAsmaroGTA : Script
     void Effects()
     {
         Fr++;
+        CamTick();
         Ped p = P; Vehicle v = p.IsInVehicle() ? p.CurrentVehicle : null; DateTime now = DateTime.Now;
         List<string> done = null;
         foreach (KeyValuePair<string, DateTime> kv in Fx) if (now > kv.Value) { if (done == null) done = new List<string>(); done.Add(kv.Key); }
@@ -2781,11 +3153,23 @@ public class OverlyAsmaroGTA : Script
             Color col = Hsv((Fr * 3) % 360);
             foreach (Vehicle x in World.GetNearbyVehicles(p.Position, 80f)) { x.Mods.CustomPrimaryColor = col; x.Mods.CustomSecondaryColor = col; }
         }
-        if (Fx.ContainsKey("quake") && Fr % 6 == 0)
+        if (Fx.ContainsKey("quake"))
         {
             float qk = Math.Min(4f, 1f + 0.3f * (Pwr("quake") - 1));
-            foreach (Vehicle x in World.GetNearbyVehicles(p.Position, 70f)) x.Velocity = x.Velocity + new Vector3(Rf(-2, 2) * qk, Rf(-2, 2) * qk, Rf(0.5f, 3f) * qk);
-            if (Fr % 30 == 0) Function.Call(Hash.SET_PED_TO_RAGDOLL, p.Handle, 800, 800, 0, false, false, false);
+            Entity me = v != null ? (Entity)v : (Entity)p;
+            // الأرض نفسها بتهز اللاعب/السيارة (مش بس الشاشة)
+            if (Fr % 2 == 0) me.Velocity = me.Velocity + new Vector3(Rf(-1f, 1f) * 2.4f * qk, Rf(-1f, 1f) * 2.4f * qk, (Fr % 4 == 0) ? Rf(0.8f, 2.4f) * qk : 0f);
+            if (v == null && Fr % 24 == 0) Function.Call(Hash.SET_PED_TO_RAGDOLL, p.Handle, 700, 700, 0, false, false, false);
+            if (Fr % 6 == 0)
+            {
+                foreach (Vehicle x in World.GetNearbyVehicles(p.Position, 70f)) if (x != v) x.Velocity = x.Velocity + new Vector3(Rf(-2, 2) * qk, Rf(-2, 2) * qk, Rf(0.5f, 3f) * qk);
+            }
+            if (Fr % 40 == 0)
+            {
+                int qn = 0;
+                foreach (Ped x in World.GetNearbyPeds(p.Position, 60f)) { if (x == p || qn++ > 12) continue; Function.Call(Hash.SET_PED_TO_RAGDOLL, x.Handle, 900, 900, 0, false, false, false); }
+            }
+            if (Fr % 45 == 0) Function.Call(Hash.SHAKE_GAMEPLAY_CAM, "ROAD_VIBRATION_SHAKE", 3f * qk);
         }
         if (Fx.ContainsKey("crazy") && v != null && Fr % 20 == 0) v.ForwardSpeed = Math.Max(v.Speed, 60f);
         if (Fx.ContainsKey("crazy") && Fr % 20 == 0)
@@ -2821,7 +3205,8 @@ public class OverlyAsmaroGTA : Script
             if (!Ok(al) || al.IsDead) { Aliens.RemoveAt(ai); continue; }
             if (Fr % 5 != 0) continue;
             float dd = al.Position.DistanceTo(p.Position);
-            if (dd < 55f && now >= PushNext && Function.Call<bool>(Hash.IS_PED_SHOOTING, al.Handle))
+            if (dd < 75f && Function.Call<bool>(Hash.IS_PED_SHOOTING, al.Handle)) AlienArc(al);
+            if (false && now >= PushNext && Function.Call<bool>(Hash.IS_PED_SHOOTING, al.Handle))
             {
                 float dx = p.Position.X - al.Position.X, dy = p.Position.Y - al.Position.Y;
                 float ln = (float)Math.Sqrt(dx * dx + dy * dy); if (ln < 0.1f) continue;
@@ -2830,17 +3215,30 @@ public class OverlyAsmaroGTA : Script
                 else { Function.Call(Hash.SET_PED_TO_RAGDOLL, p.Handle, 1500, 1500, 0, false, false, false); p.Velocity = new Vector3(dx * 13f, dy * 13f, 3f); }
             }
         }
+        PlanetsTick(Game.LastFrameTime);
+        AlienDraw();
+        ZombiesTick(p, v, now);
+        NewFxTick(p, v, now);
+        if (Fx.ContainsKey("bounce") && v != null && Fr % 50 == 0 && v.HeightAboveGround < 1.6f) v.Velocity = v.Velocity + new Vector3(0f, 0f, 9f);
+        if (Fx.ContainsKey("icegrip") && v != null) Function.Call((Hash)0x222FF6A823D122E2UL, v.Handle, true);
+        if (RampsL.Count > 0)
+        {
+            for (int rpi = RampsL.Count - 1; rpi >= 0; rpi--) if (now > RampsL[rpi].Until) RampsL.RemoveAt(rpi);
+            if (v != null && now >= RampLaunchNext && v.Speed > 7f)
+            {
+                foreach (RampI rp in RampsL)
+                {
+                    Vector3 rel = v.Position - rp.C; float al = Vector3.Dot(rel, rp.D);
+                    float lat = Math.Abs(rel.X * rp.D.Y - rel.Y * rp.D.X);
+                    if (lat < rp.Wid * 0.5f + 0.5f && al > rp.Len * 0.28f && al < rp.Len * 0.6f && v.HeightAboveGround < 3.5f)
+                    { v.Velocity = v.Velocity + new Vector3(0f, 0f, 3.5f + 0.16f * v.Speed); RampLaunchNext = now.AddMilliseconds(1800); break; }
+                }
+            }
+        }
         if (Fx.ContainsKey("nuke") && Fr % Math.Max(2, 8 / Pwr("nuke")) == 0)
         {
             double an = R.NextDouble() * 6.283; float rd = Rf(30f, 150f);
             Boom(p.Position + new Vector3((float)Math.Cos(an) * rd, (float)Math.Sin(an) * rd, 0f), R.Next(2) == 0 ? 4 : 6, 3f);
-        }
-        if (Fx.ContainsKey("meteor") && Fr % Math.Max(6, 30 / Pwr("meteor")) == 0)
-        {
-            string[] ms = { "prop_rock_4_big2", "prop_rock_4_c", "prop_rock_1_a" };
-            Prop m = null;
-            foreach (string s in ms) { m = MkProp(s, p.Position + new Vector3(Rf(-45f, 45f), Rf(-45f, 45f), 130f), false, true, false); if (m != null) break; }
-            if (m != null) { m.HasGravity = true; Meteors.Add(m); Track(m, 20, true); }
         }
         for (int i = Meteors.Count - 1; i >= 0; i--)
         {
@@ -2928,6 +3326,261 @@ public class OverlyAsmaroGTA : Script
         if (olds != null) foreach (string f in olds) { SprCache.Remove(f); try { File.Delete(f); } catch { } }
     }
 
+
+    // =====================================================================
+    //  LOOK: ألوان السيارات بلون العلم + جاكيت ASMARO + ستايل الجو
+    // =====================================================================
+    readonly Dictionary<string, Color[]> FlagPal = new Dictionary<string, Color[]>();
+
+    // بياخد أهم 3 ألوان من صورة العلم (الألوان الزاهية الها أفضلية)
+    static Color[] FlagPalette(Bitmap src)
+    {
+        int W = 48, H = 32;
+        long[] sr = new long[512], sg = new long[512], sb = new long[512]; int[] n = new int[512];
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+            {
+                Color c = src.GetPixel(Math.Min(src.Width - 1, x * src.Width / W), Math.Min(src.Height - 1, y * src.Height / H));
+                if (c.A < 128) continue;
+                int k = ((c.R >> 5) << 6) | ((c.G >> 5) << 3) | (c.B >> 5);
+                sr[k] += c.R; sg[k] += c.G; sb[k] += c.B; n[k]++;
+            }
+        List<Color> cols = new List<Color>(); List<double> sc = new List<double>();
+        for (int k = 0; k < 512; k++)
+        {
+            if (n[k] < 6) continue;
+            Color c = Color.FromArgb(255, (int)(sr[k] / n[k]), (int)(sg[k] / n[k]), (int)(sb[k] / n[k]));
+            int mx = Math.Max(c.R, Math.Max(c.G, c.B)), mn = Math.Min(c.R, Math.Min(c.G, c.B));
+            double sat = mx == 0 ? 0 : (double)(mx - mn) / mx;
+            cols.Add(c); sc.Add(n[k] * (1.0 + 1.3 * sat));
+        }
+        Color[] res = new Color[3];
+        if (cols.Count == 0) { res[0] = Color.FromArgb(225, 20, 35); res[1] = Color.White; res[2] = res[0]; return res; }
+        int b0 = 0; for (int i = 1; i < cols.Count; i++) if (sc[i] > sc[b0]) b0 = i;
+        res[0] = cols[b0];
+        int b1 = -1; for (int i = 0; i < cols.Count; i++) { if (CDist(cols[i], res[0]) < 110) continue; if (b1 < 0 || sc[i] > sc[b1]) b1 = i; }
+        res[1] = b1 >= 0 ? cols[b1] : Color.FromArgb(255, res[0].R * 6 / 10, res[0].G * 6 / 10, res[0].B * 6 / 10);
+        int b2 = -1; for (int i = 0; i < cols.Count; i++) { if (CDist(cols[i], res[0]) < 90 || CDist(cols[i], res[1]) < 90) continue; if (b2 < 0 || sc[i] > sc[b2]) b2 = i; }
+        res[2] = b2 >= 0 ? cols[b2] : res[0];
+        return res;
+    }
+    static double CDist(Color a, Color b) { double dr = a.R - b.R, dg = a.G - b.G, db = a.B - b.B; return Math.Sqrt(dr * dr + dg * dg + db * db); }
+
+    void PaintFlagCar(FlagCar f)
+    {
+        Color[] pal = null;
+        lock (FGL) { if (!FlagPal.TryGetValue(f.Cc, out pal)) pal = null; }
+        if (!Ok(f.V)) return;
+        if (pal == null && (DateTime.Now - f.Born).TotalSeconds < 8) return;
+        f.Painted = true;
+        Vehicle v = f.V; int h = v.Handle;
+        Tune(v);
+        if (pal == null) return;
+        v.Mods.CustomPrimaryColor = pal[0];
+        v.Mods.CustomSecondaryColor = pal[1];
+        Function.Call(Hash.SET_VEHICLE_TYRE_SMOKE_COLOR, h, pal[2].R, pal[2].G, pal[2].B);
+        for (int i = 0; i < 4; i++) Function.Call((Hash)0x2AA720E4287BF269UL, h, i, true);
+        Function.Call((Hash)0x8E0A582209A62695UL, h, pal[2].R, pal[2].G, pal[2].B);
+        v.DirtLevel = 0f;
+    }
+
+    // ---------------- ستايل الجو (ألوان / غروب / أرض مبلولة) ----------------
+    static readonly string[] VisNames = { "OFF", "GOLDEN DAY", "AFTER RAIN", "SUNSET" };
+    int VisIdx; bool OutfitOn = true, OutfitPatch = true;
+    string VisMod; float VisStr; DateTime VisNext = DateTime.MinValue;
+
+    void LoadLook()
+    {
+        try
+        {
+            string f = Path.Combine(Dir, "look.txt");
+            if (!File.Exists(f)) return;
+            string[] s = File.ReadAllText(f).Split(',');
+            int a, b, c;
+            if (s.Length >= 3 && int.TryParse(s[0], out a) && int.TryParse(s[1], out b) && int.TryParse(s[2], out c)) { VisIdx = Math.Max(0, Math.Min(VisNames.Length - 1, a)); OutfitOn = b != 0; OutfitPatch = c != 0; }
+        }
+        catch { }
+    }
+    void SaveLook() { try { File.WriteAllText(Path.Combine(Dir, "look.txt"), VisIdx + "," + (OutfitOn ? 1 : 0) + "," + (OutfitPatch ? 1 : 0)); } catch { } }
+
+    bool FxOn(string n) { DateTime e; return Fx.TryGetValue(n, out e) && e > DateTime.Now; }
+
+    void ApplyVisual()
+    {
+        VisNext = DateTime.Now.AddSeconds(3);
+        if (VisIdx == 0) { VisMod = null; Function.Call(Hash.CLEAR_TIMECYCLE_MODIFIER); return; }
+        string wx; int hr, mn;
+        if (VisIdx == 1) { wx = "EXTRASUNNY"; hr = 16; mn = 30; VisMod = "rply_saturation"; VisStr = 0.35f; }
+        else if (VisIdx == 2) { wx = "CLEARING"; hr = 9; mn = 30; VisMod = "rply_contrast"; VisStr = 0.35f; }
+        else { wx = "EXTRASUNNY"; hr = 18; mn = 40; VisMod = "rply_saturation"; VisStr = 0.55f; }
+        Function.Call(Hash.SET_WEATHER_TYPE_NOW_PERSIST, wx);
+        Function.Call(Hash.SET_CLOCK_TIME, hr, mn, 0);
+        ReapplyVisual();
+    }
+    void ReapplyVisual()
+    {
+        if (VisMod == null) return;
+        Function.Call(Hash.SET_TIMECYCLE_MODIFIER, VisMod);
+        Function.Call(Hash.SET_TIMECYCLE_MODIFIER_STRENGTH, VisStr);
+    }
+    void MountainLook()
+    {
+        if (VisIdx > 0) ApplyVisual();
+        if (OutfitOn) ApplyOutfit(true);
+    }
+
+    // ---------------- اللبس (جاكيت) ----------------
+    static readonly int[] WdComp = { 11, 3, 8, 4, 6 };
+    static readonly string[] WdName = { "JACKET", "ARMS", "SHIRT", "PANTS", "SHOES" };
+    readonly int[] WdD = new int[5], WdT = new int[5], WdBD = new int[5], WdBT = new int[5];
+    bool WdOn; int WdSlot;
+
+    string OutfitFile() { return Path.Combine(Dir, "outfit_" + P.Model.Hash.ToString() + ".txt"); }
+    bool ApplyOutfit(bool say)
+    {
+        string f = OutfitFile();
+        if (!File.Exists(f)) { if (say) Sub("~y~No jacket picked yet: F6 > ASMARO JACKET > ENTER"); return false; }
+        foreach (string s in File.ReadAllText(f).Split(';'))
+        {
+            string[] q = s.Split(':'); int c, d, tx;
+            if (q.Length == 3 && int.TryParse(q[0], out c) && int.TryParse(q[1], out d) && int.TryParse(q[2], out tx))
+                Function.Call(Hash.SET_PED_COMPONENT_VARIATION, P.Handle, c, d, tx, 0);
+        }
+        return true;
+    }
+    void WdApply(int i) { Function.Call(Hash.SET_PED_COMPONENT_VARIATION, P.Handle, WdComp[i], WdD[i], WdT[i], 0); }
+    void WdStart()
+    {
+        MenuOn = false; WdOn = true; WdSlot = 0;
+        for (int i = 0; i < 5; i++)
+        {
+            WdD[i] = Function.Call<int>(Hash.GET_PED_DRAWABLE_VARIATION, P.Handle, WdComp[i]);
+            WdT[i] = Function.Call<int>(Hash.GET_PED_TEXTURE_VARIATION, P.Handle, WdComp[i]);
+            WdBD[i] = WdD[i]; WdBT[i] = WdT[i];
+        }
+        Sub("~y~Wardrobe: move the mouse to see yourself from all sides");
+    }
+    void WdKey(KeyEventArgs e)
+    {
+        Keys k = e.KeyCode;
+        if (k == Keys.Escape || k == Keys.Back || k == Keys.F6)
+        {
+            for (int i = 0; i < 5; i++) { WdD[i] = WdBD[i]; WdT[i] = WdBT[i]; WdApply(i); }
+            WdOn = false; return;
+        }
+        if (k == Keys.Up) WdSlot = (WdSlot + 4) % 5;
+        else if (k == Keys.Down) WdSlot = (WdSlot + 1) % 5;
+        else if (k == Keys.Left || k == Keys.Right)
+        {
+            int n = Function.Call<int>(Hash.GET_NUMBER_OF_PED_DRAWABLE_VARIATIONS, P.Handle, WdComp[WdSlot]);
+            if (n <= 0) return;
+            WdD[WdSlot] = (WdD[WdSlot] + n + (k == Keys.Right ? 1 : -1)) % n; WdT[WdSlot] = 0; WdApply(WdSlot);
+        }
+        else if (k == Keys.Z || k == Keys.X)
+        {
+            int n = Function.Call<int>(Hash.GET_NUMBER_OF_PED_TEXTURE_VARIATIONS, P.Handle, WdComp[WdSlot], WdD[WdSlot]);
+            if (n <= 0) return;
+            WdT[WdSlot] = (WdT[WdSlot] + n + (k == Keys.X ? 1 : -1)) % n; WdApply(WdSlot);
+        }
+        else if (k == Keys.B) { OutfitPatch = !OutfitPatch; SaveLook(); }
+        else if (k == Keys.Return)
+        {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 5; i++) { if (i > 0) sb.Append(';'); sb.Append(WdComp[i] + ":" + WdD[i] + ":" + WdT[i]); }
+            try { File.WriteAllText(OutfitFile(), sb.ToString()); } catch { }
+            OutfitOn = true; SaveLook(); WdOn = false;
+            Sub("~g~Outfit saved - it is worn every time you start the Mountain");
+        }
+    }
+    void WdDraw()
+    {
+        foreach (int ctl in new int[] { 27, 172, 173, 174, 175, 176, 177 }) Function.Call(Hash.DISABLE_CONTROL_ACTION, 0, ctl, true);
+        Rect(0.17f, 0.5f, 0.30f, 0.46f, 0, 0, 0, 205);
+        Rect(0.17f, 0.27f, 0.30f, 0.004f, 255, 205, 40, 255);
+        Rect(0.17f, 0.73f, 0.30f, 0.004f, 255, 205, 40, 255);
+        Txt("WARDROBE", 0.17f, 0.28f, 0.8f, 255, 225, 40);
+        for (int i = 0; i < 5; i++)
+        {
+            float y = 0.35f + i * 0.058f;
+            int nd = Function.Call<int>(Hash.GET_NUMBER_OF_PED_DRAWABLE_VARIATIONS, P.Handle, WdComp[i]);
+            bool sel = i == WdSlot;
+            if (sel) Rect(0.17f, y + 0.017f, 0.28f, 0.042f, 255, 205, 40, 70);
+            Txt(WdName[i] + "   " + WdD[i] + " / " + Math.Max(0, nd - 1) + "   color " + WdT[i], 0.17f, y, 0.52f, sel ? 255 : 255, sel ? 225 : 255, sel ? 40 : 255);
+        }
+        Txt("UP/DOWN item   LEFT/RIGHT style   Z/X color", 0.17f, 0.645f, 0.34f, 200, 200, 200);
+        Txt("B  ASMARO back print: " + (OutfitPatch ? "ON" : "OFF"), 0.17f, 0.675f, 0.38f, 255, 225, 40);
+        Txt("ENTER = save     ESC = cancel", 0.17f, 0.703f, 0.34f, 200, 200, 200);
+    }
+
+    // ---------------- كتابة ASMARO على ضهر الجاكيت (ملصق بيتبع الضهر) ----------------
+    string PatchFile; bool PatchTried;
+    void MakePatch()
+    {
+        if (PatchTried) return; PatchTried = true;
+        try
+        {
+            string fn = Path.Combine(Dir, "asmaro_back_v1.png");
+            if (!File.Exists(fn))
+            {
+                int W = 800, H = 200;
+                using (Bitmap bm = new Bitmap(W, H, PixelFormat.Format32bppArgb))
+                using (Graphics g = Graphics.FromImage(bm))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                    FontFamily ff; try { ff = new FontFamily("Arial Black"); } catch { ff = FontFamily.GenericSansSerif; }
+                    StringFormat sf = new StringFormat(); sf.Alignment = StringAlignment.Center; sf.LineAlignment = StringAlignment.Center;
+                    using (GraphicsPath gp = new GraphicsPath())
+                    {
+                        gp.AddString("ASMARO", ff, (int)FontStyle.Bold, 150f, new RectangleF(0, 0, W, H), sf);
+                        using (Pen sh = new Pen(Color.FromArgb(150, 0, 0, 0), 16f)) { sh.LineJoin = LineJoin.Round; g.TranslateTransform(5f, 6f); g.DrawPath(sh, gp); g.ResetTransform(); }
+                        using (Pen ol = new Pen(Color.FromArgb(255, 20, 14, 8), 12f)) { ol.LineJoin = LineJoin.Round; g.DrawPath(ol, gp); }
+                        using (LinearGradientBrush gb = new LinearGradientBrush(new RectangleF(0, 30, W, 140), Color.FromArgb(255, 255, 238, 130), Color.FromArgb(255, 205, 140, 20), 90f)) g.FillPath(gb, gp);
+                        using (Pen st = new Pen(Color.FromArgb(200, 255, 250, 210), 2f)) { st.DashStyle = DashStyle.Dash; g.DrawPath(st, gp); }
+                    }
+                    bm.Save(fn, ImageFormat.Png);
+                }
+            }
+            PatchFile = fn;
+        }
+        catch { PatchFile = null; }
+    }
+    void DrawBackPatch()
+    {
+        if (!OutfitOn || !OutfitPatch || MenuOn) return;
+        Ped p = P;
+        if (!Ok(p) || p.IsDead || p.IsInVehicle()) return;
+        if (PatchFile == null) MakePatch();
+        if (PatchFile == null) return;
+        Vector3 cam = Function.Call<Vector3>(Hash.GET_GAMEPLAY_CAM_COORD);
+        Vector3 rot = Function.Call<Vector3>(Hash.GET_GAMEPLAY_CAM_ROT, 2);
+        float fov = Function.Call<float>(Hash.GET_GAMEPLAY_CAM_FOV);
+        double rz = rot.Z * Math.PI / 180.0, rx = rot.X * Math.PI / 180.0;
+        float cfx = (float)(-Math.Sin(rz) * Math.Cos(rx)), cfy = (float)(Math.Cos(rz) * Math.Cos(rx));
+        Vector3 fw = p.ForwardVector;
+        float fl = (float)Math.Sqrt(fw.X * fw.X + fw.Y * fw.Y), cl = (float)Math.Sqrt(cfx * cfx + cfy * cfy);
+        if (fl < 0.01f || cl < 0.01f) return;
+        float fx = fw.X / fl, fy = fw.Y / fl;
+        float vis = (cfx * fx + cfy * fy) / cl;
+        if (vis < 0.30f) return;
+        Vector3 bp = Function.Call<Vector3>(Hash.GET_PED_BONE_COORDS, p.Handle, 24818, 0f, 0f, 0f);
+        bp = new Vector3(bp.X - fx * 0.17f, bp.Y - fy * 0.17f, bp.Z + 0.02f);
+        float sx, sy;
+        if (!Proj(bp, out sx, out sy)) return;
+        float dist = (bp - cam).Length();
+        if (dist < 0.8f || dist > 25f) return;
+        float perM = 1f / (2f * dist * (float)Math.Tan(fov * 0.5 * Math.PI / 180.0));
+        float hN = 0.10f * perM, asp = 4f * vis;
+        float ar = Function.Call<float>(Hash.GET_ASPECT_RATIO, false);
+        DrawSpr(PatchFile, sx - 0.5f * hN * asp / ar, sy - hN * 0.5f, hN, asp, false);
+    }
+
+    void LookTick()
+    {
+        if (VisMod != null && DateTime.Now > VisNext && !FxOn("drunk")) { VisNext = DateTime.Now.AddSeconds(3); ReapplyVisual(); }
+        DrawBackPatch();
+    }
+
     void OnTick(object sender, EventArgs e)
     {
         if (!PtfxReq) { PtfxReq = true; Function.Call(Hash.REQUEST_NAMED_PTFX_ASSET, "core"); }
@@ -2946,6 +3599,7 @@ public class OverlyAsmaroGTA : Script
         Effects();
         Labels();
         DrawCp(); CpTick(); PkTick(); PickTick(); RTick(); PolTick();
+        try { LookTick(); } catch { }
         if (Fx.ContainsKey("cage")) { int jl = (int)Math.Max(0, (CageUntil - DateTime.Now).TotalSeconds); Txt("JAIL TIME", 0.5f, 0.14f, 0.5f, 255, 255, 255); Txt((jl / 60).ToString("00") + ":" + (jl % 60).ToString("00"), 0.5f, 0.165f, 0.9f, 255, 170, 0); }
         if (!MtInit) { MtInit = true; MtEnd = DateTime.Now.AddSeconds(MtBase); Function.Call(Hash.SET_NEW_WAYPOINT, CpPos.X, CpPos.Y); }
         if (MtOn)
@@ -2992,7 +3646,7 @@ public class OverlyAsmaroGTA : Script
     bool MenuOn; int MSel, MtIdx = 4, PolIdx;
     static readonly int[] MtOpts = { 0, 5, 10, 15, 20, 30, 45, 60 };
     static readonly int[] PolOpts = { 0, 5, 10, 15, 20, 30, 45, 60 };
-    const int MRows = 7;
+    const int MRows = 9;
     bool PolOn, PolGrp, Coup, EnemyNear;
     int GangLvl = 2, GangGrp, CopGrp, PolFreed, PolAllyId, PolGangNo;
     DateTime PolEnd = DateTime.MinValue, PolLastZ = DateTime.Now, PolNextZone = DateTime.MinValue, PolNextAlly = DateTime.MinValue, CoupNext = DateTime.MinValue, PolErrAt = DateTime.MinValue;
@@ -3042,6 +3696,8 @@ public class OverlyAsmaroGTA : Script
             if (PolOn) PolEnd = PolOpts[PolIdx] > 0 ? DateTime.Now.AddMinutes(PolOpts[PolIdx]) : DateTime.MinValue;
         }
         else if (MSel == 5) GangLvl = Math.Max(1, Math.Min(5, GangLvl + d));
+        else if (MSel == 6) { VisIdx = (VisIdx + VisNames.Length + d) % VisNames.Length; ApplyVisual(); SaveLook(); }
+        else if (MSel == 7) { OutfitOn = !OutfitOn; SaveLook(); if (OutfitOn) ApplyOutfit(true); }
     }
     void MenuDo(int row)
     {
@@ -3049,21 +3705,22 @@ public class OverlyAsmaroGTA : Script
         {
             MenuOn = false; RStop(); PkClear(); ModeChosen = true;
             int m = MtOpts[MtIdx];
-            if (m == 0) { MtOn = false; Sub("~y~Mountain timer OFF"); }
+            if (m == 0) { MtOn = false; try { MountainLook(); } catch { } Sub("~y~Mountain timer OFF"); }
             else { Dictionary<string, string> c = new Dictionary<string, string>(); c["a"] = "mt_start"; c["t"] = m.ToString(); Run(c); }
         }
         else if (row == 1) { MenuOn = false; RStop(); ModeChosen = true; StartParkour(); }
         else if (row == 2) { MenuOn = false; ModeChosen = true; REnter(); }
         else if (row == 3) PolToggle();
-        else if (row == 4 || row == 5) MenuAdj(1);
+        else if (row == 4 || row == 5 || row == 6) MenuAdj(1);
+        else if (row == 7) WdStart();
         else MenuOn = false;
     }
     void MenuDraw()
     {
-        Rect(0.5f, 0.5f, 0.46f, 0.52f, 0, 0, 0, 205);
-        Rect(0.5f, 0.245f, 0.46f, 0.004f, 255, 205, 40, 255);
-        Rect(0.5f, 0.755f, 0.46f, 0.004f, 255, 205, 40, 255);
-        Txt("OVERLYASMARO", 0.5f, 0.255f, 0.85f, 255, 225, 40);
+        Rect(0.5f, 0.5f, 0.52f, 0.70f, 0, 0, 0, 205);
+        Rect(0.5f, 0.155f, 0.52f, 0.004f, 255, 205, 40, 255);
+        Rect(0.5f, 0.845f, 0.52f, 0.004f, 255, 205, 40, 255);
+        Txt("OVERLYASMARO", 0.5f, 0.165f, 0.85f, 255, 225, 40);
         int m = MtOpts[MtIdx], pm = PolOpts[PolIdx];
         string[] rows = new string[MRows];
         rows[0] = "1  MOUNTAIN  [PLAY]      time:  < " + (m == 0 ? "OFF" : m + " min") + " >";
@@ -3072,18 +3729,20 @@ public class OverlyAsmaroGTA : Script
         rows[3] = "4  POLICE MODE:   " + (PolOn ? "ON" : "OFF");
         rows[4] = "    POLICE TIME:   < " + (pm == 0 ? "UNLIMITED" : pm + " min") + " >";
         rows[5] = "    GANG POWER:   < " + GangLvl + " / 5 >";
-        rows[6] = "    CLOSE";
+        rows[6] = "    WORLD LOOK:   < " + VisNames[VisIdx] + " >";
+        rows[7] = "    ASMARO JACKET:   < " + (OutfitOn ? "ON" : "OFF") + " >   ENTER = pick";
+        rows[8] = "    CLOSE";
         for (int i = 0; i < MRows; i++)
         {
-            float y = 0.325f + i * 0.058f;
+            float y = 0.245f + i * 0.058f;
             bool sel = i == MSel;
-            if (sel) Rect(0.5f, y + 0.02f, 0.43f, 0.048f, 255, 205, 40, 70);
+            if (sel) Rect(0.5f, y + 0.02f, 0.49f, 0.048f, 255, 205, 40, 70);
             int r = 255, g = 255, b = 255;
             if (sel) { r = 255; g = 225; b = 40; }
             if (i == 3 && PolOn) { r = 90; g = 255; b = 120; }
-            Txt(rows[i], 0.5f, y, 0.62f, r, g, b);
+            Txt(rows[i], 0.5f, y, 0.60f, r, g, b);
         }
-        Txt("UP/DOWN select    LEFT/RIGHT change    ENTER confirm    F6 close", 0.5f, 0.725f, 0.38f, 200, 200, 200);
+        Txt("UP/DOWN select    LEFT/RIGHT change    ENTER confirm    F6 close", 0.5f, 0.79f, 0.38f, 200, 200, 200);
     }
 
     // ---------------- تشغيل/إيقاف مود الشرطة ----------------
